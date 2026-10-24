@@ -1,17 +1,26 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use crate::log::RaftLog;
 use crate::storage::PersistentState;
-use crate::types::{Config, HardState, LogIndex, Message, NodeId, Role, Term};
+use crate::types::{Config, HardState, LogEntry, LogIndex, Message, NodeId, Payload, Role, Term};
+
+const MAX_ENTRIES_PER_MESSAGE: usize = 64;
 
 #[derive(Debug, Default)]
 pub struct Output {
     pub hard_state: Option<HardState>,
+    pub truncate_from: Option<LogIndex>,
+    pub append: Vec<LogEntry>,
     // отправлять только после того, как hard_state и лог сохранены на диск
     pub messages: Vec<(NodeId, Message)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotLeader {
+    pub leader_hint: Option<NodeId>,
 }
 
 pub struct RaftNode {
@@ -33,6 +42,10 @@ pub struct RaftNode {
     election_timeout: u64,
     heartbeat_elapsed: u64,
     votes: BTreeSet<NodeId>,
+
+    // BTreeMap ради фиксированного порядка обхода, иначе симулятор не детерминирован
+    next_index: BTreeMap<NodeId, LogIndex>,
+    match_index: BTreeMap<NodeId, LogIndex>,
 
     out: Output,
 }
@@ -66,6 +79,8 @@ impl RaftNode {
             election_timeout: 0,
             heartbeat_elapsed: 0,
             votes: BTreeSet::new(),
+            next_index: BTreeMap::new(),
+            match_index: BTreeMap::new(),
             out: Output::default(),
         };
         node.reset_election_timer();
@@ -105,7 +120,7 @@ impl RaftNode {
             self.heartbeat_elapsed += 1;
             if self.heartbeat_elapsed >= self.config.heartbeat_interval {
                 self.heartbeat_elapsed = 0;
-                self.broadcast_heartbeat();
+                self.broadcast_append_entries();
             }
         } else {
             self.election_elapsed += 1;
@@ -132,11 +147,39 @@ impl RaftNode {
                 self.handle_vote_response(from, term, vote_granted)
             }
             Message::AppendEntries {
-                term, leader_id, ..
-            } => self.handle_append_entries(term, leader_id),
-            Message::AppendEntriesResponse { .. } => {}
+                term,
+                leader_id,
+                prev_log_index,
+                prev_log_term,
+                entries,
+                ..
+            } => {
+                self.handle_append_entries(term, leader_id, prev_log_index, prev_log_term, entries)
+            }
+            Message::AppendEntriesResponse {
+                term,
+                success,
+                match_index,
+                next_index_hint,
+            } => self.handle_append_response(from, term, success, match_index, next_index_hint),
         }
         self.take_output()
+    }
+
+    pub fn propose(&mut self, data: Vec<u8>) -> Result<(LogIndex, Output), NotLeader> {
+        if self.role != Role::Leader {
+            return Err(NotLeader {
+                leader_hint: self.leader_id,
+            });
+        }
+        let index = self.log.last_index() + 1;
+        self.append_entry(LogEntry {
+            term: self.current_term,
+            index,
+            payload: Payload::Data(data),
+        });
+        self.broadcast_append_entries();
+        Ok((index, self.take_output()))
     }
 
     fn majority(&self) -> usize {
@@ -154,6 +197,19 @@ impl RaftNode {
 
     fn send(&mut self, to: NodeId, msg: Message) {
         self.out.messages.push((to, msg));
+    }
+
+    // лог меняется только через эти две функции, так каждое изменение попадает и на диск
+    fn append_entry(&mut self, entry: LogEntry) {
+        self.out.append.push(entry.clone());
+        self.log.append(entry);
+    }
+
+    fn truncate_log(&mut self, from: LogIndex) {
+        // на диске truncate выполняется раньше append, здесь порядок тот же
+        debug_assert!(self.out.append.is_empty());
+        self.log.truncate_from(from);
+        self.out.truncate_from = Some(from);
     }
 
     fn take_output(&mut self) -> Output {
@@ -250,40 +306,134 @@ impl RaftNode {
         self.role = Role::Leader;
         self.leader_id = Some(self.id);
         self.heartbeat_elapsed = 0;
-        self.broadcast_heartbeat();
+        let next = self.log.last_index() + 1;
+        for &peer in &self.peers {
+            self.next_index.insert(peer, next);
+            self.match_index.insert(peer, 0);
+        }
+        self.broadcast_append_entries();
     }
 
-    fn broadcast_heartbeat(&mut self) {
-        let msg = Message::AppendEntries {
-            term: self.current_term,
-            leader_id: self.id,
-            prev_log_index: self.log.last_index(),
-            prev_log_term: self.log.last_term(),
-            entries: Vec::new(),
-            leader_commit: 0,
-        };
+    fn broadcast_append_entries(&mut self) {
         for peer in self.peers.clone() {
-            self.send(peer, msg.clone());
+            self.send_append_entries(peer);
         }
     }
 
-    fn handle_append_entries(&mut self, term: Term, leader_id: NodeId) {
+    fn send_append_entries(&mut self, peer: NodeId) {
+        let next = self.next_index[&peer];
+        let prev_log_index = next - 1;
+        let prev_log_term = self
+            .log
+            .term_at(prev_log_index)
+            .expect("next_index never points past the end of the log");
+        let entries = self
+            .log
+            .entries_from(next, MAX_ENTRIES_PER_MESSAGE)
+            .to_vec();
+        self.send(
+            peer,
+            Message::AppendEntries {
+                term: self.current_term,
+                leader_id: self.id,
+                prev_log_index,
+                prev_log_term,
+                entries,
+                leader_commit: 0,
+            },
+        );
+    }
+
+    fn handle_append_entries(
+        &mut self,
+        term: Term,
+        leader_id: NodeId,
+        prev_log_index: LogIndex,
+        prev_log_term: Term,
+        entries: Vec<LogEntry>,
+    ) {
         if term < self.current_term {
             // отвечаем своим term, чтобы устаревший лидер ушёл в follower
-            self.send(
-                leader_id,
-                Message::AppendEntriesResponse {
-                    term: self.current_term,
-                    success: false,
-                    match_index: 0,
-                    next_index_hint: 0,
-                },
-            );
+            self.reply_append(leader_id, false, 0, 0);
             return;
         }
         // §5.2 кандидат признаёт лидера своего term
         self.become_follower(term);
         self.leader_id = Some(leader_id);
         self.reset_election_timer();
+
+        // §5.3 consistency check по prevLogIndex и prevLogTerm
+        if self.log.term_at(prev_log_index) != Some(prev_log_term) {
+            // подсказка для отката nextIndex, при коротком логе сразу на его конец
+            let hint = prev_log_index.min(self.log.last_index() + 1);
+            self.reply_append(leader_id, false, 0, hint);
+            return;
+        }
+
+        let last_new_index = prev_log_index + entries.len() as LogIndex;
+        for entry in entries {
+            match self.log.term_at(entry.index) {
+                // запись уже есть, это повтор сообщения
+                Some(existing_term) if existing_term == entry.term => {}
+                // §5.3 конфликт, удаляем эту запись и всё после неё
+                Some(_) => {
+                    self.truncate_log(entry.index);
+                    self.append_entry(entry);
+                }
+                None => self.append_entry(entry),
+            }
+        }
+        self.reply_append(leader_id, true, last_new_index, 0);
+    }
+
+    fn reply_append(
+        &mut self,
+        to: NodeId,
+        success: bool,
+        match_index: LogIndex,
+        next_index_hint: LogIndex,
+    ) {
+        self.send(
+            to,
+            Message::AppendEntriesResponse {
+                term: self.current_term,
+                success,
+                match_index,
+                next_index_hint,
+            },
+        );
+    }
+
+    fn handle_append_response(
+        &mut self,
+        from: NodeId,
+        term: Term,
+        success: bool,
+        match_index: LogIndex,
+        next_index_hint: LogIndex,
+    ) {
+        if self.role != Role::Leader || term != self.current_term {
+            return;
+        }
+        let known_match = self.match_index[&from];
+        let next = self.next_index[&from];
+
+        if success {
+            // ответы могут прийти не по порядку, поэтому matchIndex только растёт
+            let new_match = known_match.max(match_index);
+            let new_next = next.max(new_match + 1);
+            self.match_index.insert(from, new_match);
+            self.next_index.insert(from, new_next);
+            if new_next <= self.log.last_index() {
+                self.send_append_entries(from);
+            }
+        } else {
+            // §5.3 откат nextIndex. Ниже matchIndex + 1 не опускаемся, такой отказ устарел
+            let new_next = next.min(next_index_hint).max(known_match + 1);
+            if new_next < next {
+                self.next_index.insert(from, new_next);
+                self.send_append_entries(from);
+            }
+        }
     }
 }

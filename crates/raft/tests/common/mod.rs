@@ -78,3 +78,88 @@ pub fn message_to(out: &Output, to: NodeId) -> &Message {
     assert_eq!(found.len(), 1, "expected one message to {to}: {out:?}");
     &found[0].1
 }
+
+pub fn make_leader(node: &mut RaftNode, cluster_size: u64) -> Output {
+    start_election(node);
+    let term = node.term();
+    let id = node.id();
+    for peer in (1..=cluster_size).filter(|&p| p != id) {
+        let out = node.step(peer, vote(term, true));
+        if node.role() == raft::Role::Leader {
+            return out;
+        }
+    }
+    panic!("node did not become leader");
+}
+
+pub fn append_entries(
+    term: Term,
+    leader_id: NodeId,
+    prev_log_index: u64,
+    prev_log_term: Term,
+    entries: Vec<LogEntry>,
+    leader_commit: u64,
+) -> Message {
+    Message::AppendEntries {
+        term,
+        leader_id,
+        prev_log_index,
+        prev_log_term,
+        entries,
+        leader_commit,
+    }
+}
+
+pub fn append_ok(term: Term, match_index: u64) -> Message {
+    Message::AppendEntriesResponse {
+        term,
+        success: true,
+        match_index,
+        next_index_hint: 0,
+    }
+}
+
+pub fn append_rejected(term: Term, next_index_hint: u64) -> Message {
+    Message::AppendEntriesResponse {
+        term,
+        success: false,
+        match_index: 0,
+        next_index_hint,
+    }
+}
+
+pub struct SentAppend {
+    pub term: Term,
+    pub prev_log_index: u64,
+    pub prev_log_term: Term,
+    pub entries: Vec<LogEntry>,
+    pub leader_commit: u64,
+}
+
+pub fn sent_append(out: &Output, to: NodeId) -> SentAppend {
+    match message_to(out, to) {
+        Message::AppendEntries {
+            term,
+            prev_log_index,
+            prev_log_term,
+            entries,
+            leader_commit,
+            ..
+        } => SentAppend {
+            term: *term,
+            prev_log_index: *prev_log_index,
+            prev_log_term: *prev_log_term,
+            entries: entries.clone(),
+            leader_commit: *leader_commit,
+        },
+        other => panic!("expected AppendEntries, got {other:?}"),
+    }
+}
+
+pub fn indexes(entries: &[LogEntry]) -> Vec<u64> {
+    entries.iter().map(|e| e.index).collect()
+}
+
+pub fn log_terms(node: &RaftNode) -> Vec<Term> {
+    node.log().entries().iter().map(|e| e.term).collect()
+}
