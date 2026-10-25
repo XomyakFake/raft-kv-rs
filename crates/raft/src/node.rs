@@ -16,6 +16,8 @@ pub struct Output {
     pub append: Vec<LogEntry>,
     // отправлять только после того, как hard_state и лог сохранены на диск
     pub messages: Vec<(NodeId, Message)>,
+    // каждая закоммиченная запись выдаётся ровно один раз, по порядку индексов
+    pub committed: Vec<LogEntry>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -38,6 +40,8 @@ pub struct RaftNode {
 
     role: Role,
     leader_id: Option<NodeId>,
+    commit_index: LogIndex,
+    last_applied: LogIndex,
     election_elapsed: u64,
     election_timeout: u64,
     heartbeat_elapsed: u64,
@@ -75,6 +79,10 @@ impl RaftNode {
             saved_hard_state: state.hard_state,
             role: Role::Follower,
             leader_id: None,
+            // commitIndex не хранится на диске, после рестарта узел узнаёт его
+            // от лидера и применяет лог заново
+            commit_index: 0,
+            last_applied: 0,
             election_elapsed: 0,
             election_timeout: 0,
             heartbeat_elapsed: 0,
@@ -105,6 +113,14 @@ impl RaftNode {
 
     pub fn leader_id(&self) -> Option<NodeId> {
         self.leader_id
+    }
+
+    pub fn commit_index(&self) -> LogIndex {
+        self.commit_index
+    }
+
+    pub fn last_applied(&self) -> LogIndex {
+        self.last_applied
     }
 
     pub fn log(&self) -> &RaftLog {
@@ -152,10 +168,15 @@ impl RaftNode {
                 prev_log_index,
                 prev_log_term,
                 entries,
-                ..
-            } => {
-                self.handle_append_entries(term, leader_id, prev_log_index, prev_log_term, entries)
-            }
+                leader_commit,
+            } => self.handle_append_entries(
+                term,
+                leader_id,
+                prev_log_index,
+                prev_log_term,
+                entries,
+                leader_commit,
+            ),
             Message::AppendEntriesResponse {
                 term,
                 success,
@@ -179,6 +200,8 @@ impl RaftNode {
             payload: Payload::Data(data),
         });
         self.broadcast_append_entries();
+        // в кластере из одного узла запись закоммичена сразу
+        self.advance_commit_index();
         Ok((index, self.take_output()))
     }
 
@@ -220,6 +243,14 @@ impl RaftNode {
         if hard_state != self.saved_hard_state {
             self.saved_hard_state = hard_state;
             self.out.hard_state = Some(hard_state);
+        }
+        while self.last_applied < self.commit_index {
+            self.last_applied += 1;
+            let entry = self
+                .log
+                .get(self.last_applied)
+                .expect("committed entry is in the log");
+            self.out.committed.push(entry.clone());
         }
         std::mem::take(&mut self.out)
     }
@@ -311,7 +342,15 @@ impl RaftNode {
             self.next_index.insert(peer, next);
             self.match_index.insert(peer, 0);
         }
+        // §8 no-op запись своего term. Записи прошлых term напрямую не коммитятся (§5.4.2),
+        // а вместе с этой закоммитится всё, что стоит перед ней
+        self.append_entry(LogEntry {
+            term: self.current_term,
+            index: next,
+            payload: Payload::Noop,
+        });
         self.broadcast_append_entries();
+        self.advance_commit_index();
     }
 
     fn broadcast_append_entries(&mut self) {
@@ -339,7 +378,7 @@ impl RaftNode {
                 prev_log_index,
                 prev_log_term,
                 entries,
-                leader_commit: 0,
+                leader_commit: self.commit_index,
             },
         );
     }
@@ -351,6 +390,7 @@ impl RaftNode {
         prev_log_index: LogIndex,
         prev_log_term: Term,
         entries: Vec<LogEntry>,
+        leader_commit: LogIndex,
     ) {
         if term < self.current_term {
             // отвечаем своим term, чтобы устаревший лидер ушёл в follower
@@ -377,11 +417,18 @@ impl RaftNode {
                 Some(existing_term) if existing_term == entry.term => {}
                 // §5.3 конфликт, удаляем эту запись и всё после неё
                 Some(_) => {
+                    debug_assert!(entry.index > self.commit_index, "committed entry removed");
                     self.truncate_log(entry.index);
                     self.append_entry(entry);
                 }
                 None => self.append_entry(entry),
             }
+        }
+        // рис. 2, commitIndex = min(leaderCommit, индекс последней новой записи),
+        // а не конец своего лога, там могут лежать несверенные записи
+        let new_commit = leader_commit.min(last_new_index);
+        if new_commit > self.commit_index {
+            self.commit_index = new_commit;
         }
         self.reply_append(leader_id, true, last_new_index, 0);
     }
@@ -424,6 +471,7 @@ impl RaftNode {
             let new_next = next.max(new_match + 1);
             self.match_index.insert(from, new_match);
             self.next_index.insert(from, new_next);
+            self.advance_commit_index();
             if new_next <= self.log.last_index() {
                 self.send_append_entries(from);
             }
@@ -434,6 +482,23 @@ impl RaftNode {
                 self.next_index.insert(from, new_next);
                 self.send_append_entries(from);
             }
+        }
+    }
+
+    fn advance_commit_index(&mut self) {
+        // у самого лидера совпадает весь лог
+        let mut matched: Vec<LogIndex> = self.match_index.values().copied().collect();
+        matched.push(self.log.last_index());
+        // по убыванию, тогда matched[majority - 1] есть хотя бы у majority узлов
+        matched.sort_unstable_by(|a, b| b.cmp(a));
+        let majority_index = matched[self.majority() - 1];
+
+        // §5.4.2 и рис. 8, по числу реплик коммитим только запись текущего term,
+        // запись старого term даже на большинстве ещё может быть перезаписана
+        if majority_index > self.commit_index
+            && self.log.term_at(majority_index) == Some(self.current_term)
+        {
+            self.commit_index = majority_index;
         }
     }
 }
