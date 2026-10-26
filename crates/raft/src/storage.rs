@@ -1,5 +1,6 @@
 use std::io;
 
+use crate::node::Output;
 use crate::types::{HardState, LogEntry, LogIndex};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -12,6 +13,20 @@ pub trait Storage {
     fn save_hard_state(&mut self, hard_state: HardState) -> io::Result<()>;
     fn truncate_log(&mut self, from: LogIndex) -> io::Result<()>;
     fn append_log(&mut self, entries: &[LogEntry]) -> io::Result<()>;
+}
+
+pub fn persist(storage: &mut impl Storage, out: &Output) -> io::Result<()> {
+    if let Some(hard_state) = out.hard_state {
+        storage.save_hard_state(hard_state)?;
+    }
+    // сначала удаляем конфликтующие записи, потом дописываем новые
+    if let Some(from) = out.truncate_from {
+        storage.truncate_log(from)?;
+    }
+    if !out.append.is_empty() {
+        storage.append_log(&out.append)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default)]
