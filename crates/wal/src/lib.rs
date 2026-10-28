@@ -6,6 +6,7 @@ const HEADER_LEN: usize = 8;
 
 pub struct Wal {
     file: File,
+    dropped_tail: u64,
 }
 
 impl Wal {
@@ -17,8 +18,19 @@ impl Wal {
             .open(path)?;
         let mut data = Vec::new();
         file.read_to_end(&mut data)?;
-        let records = parse_records(&data)?;
-        Ok((Wal { file }, records))
+
+        let (records, valid_len) = read_valid_records(&data);
+        let dropped_tail = (data.len() - valid_len) as u64;
+        if dropped_tail > 0 {
+            // обрезаем сам файл, иначе новые записи легли бы после мусора и не прочитались бы
+            file.set_len(valid_len as u64)?;
+            file.sync_all()?;
+        }
+        Ok((Wal { file, dropped_tail }, records))
+    }
+
+    pub fn dropped_tail(&self) -> u64 {
+        self.dropped_tail
     }
 
     pub fn append(&mut self, payload: &[u8]) -> io::Result<()> {
@@ -38,31 +50,28 @@ impl Wal {
     }
 }
 
-fn parse_records(data: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+fn read_valid_records(data: &[u8]) -> (Vec<Vec<u8>>, usize) {
     let mut records = Vec::new();
     let mut pos = 0;
-    while pos < data.len() {
+    loop {
         let rest = &data[pos..];
         if rest.len() < HEADER_LEN {
-            return Err(corrupted("incomplete record header"));
+            break;
         }
-        let len = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
-        let crc = u32::from_le_bytes(rest[4..8].try_into().unwrap());
-        if rest.len() - HEADER_LEN < len {
-            return Err(corrupted("incomplete record payload"));
+        let len = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        let crc = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]);
+        // пустых записей мы не пишем, а хвост из нулей выглядит как пустая запись с верным crc
+        if len == 0 || rest.len() - HEADER_LEN < len {
+            break;
         }
         let payload = &rest[HEADER_LEN..HEADER_LEN + len];
         if crc32fast::hash(payload) != crc {
-            return Err(corrupted("crc mismatch"));
+            break;
         }
         records.push(payload.to_vec());
         pos += HEADER_LEN + len;
     }
-    Ok(records)
-}
-
-fn corrupted(what: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("wal: {what}"))
+    (records, pos)
 }
 
 #[cfg(test)]
