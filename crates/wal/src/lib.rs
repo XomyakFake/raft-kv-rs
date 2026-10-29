@@ -1,3 +1,7 @@
+mod storage;
+
+pub use storage::WalStorage;
+
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -11,11 +15,16 @@ pub struct Wal {
 
 impl Wal {
     pub fn open(path: &Path) -> io::Result<(Wal, Vec<Vec<u8>>)> {
+        let is_new = !path.exists();
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
             .create(true)
             .open(path)?;
+        // без fsync каталога новый файл может пропасть после отключения питания
+        if is_new {
+            sync_parent_dir(path)?;
+        }
         let mut data = Vec::new();
         file.read_to_end(&mut data)?;
 
@@ -48,6 +57,14 @@ impl Wal {
     pub fn sync(&mut self) -> io::Result<()> {
         self.file.sync_data()
     }
+}
+
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    File::open(dir)?.sync_all()
 }
 
 fn read_valid_records(data: &[u8]) -> (Vec<Vec<u8>>, usize) {
