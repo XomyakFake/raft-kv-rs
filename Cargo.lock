@@ -95,6 +95,8 @@ name = "net"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "kv",
+ "raft",
  "serde",
 ]
 
