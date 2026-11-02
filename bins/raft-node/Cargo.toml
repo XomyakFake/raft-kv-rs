@@ -1,0 +1,12 @@
+[package]
+name = "raft-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+raft = { path = "../../crates/raft" }
+wal = { path = "../../crates/wal" }
+kv = { path = "../../crates/kv" }
+net = { path = "../../crates/net" }
+clap = { workspace = true }
