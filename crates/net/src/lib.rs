@@ -1,3 +1,4 @@
+pub mod client;
 pub mod frame;
 pub mod peer;
 pub mod proto;
@@ -7,6 +8,7 @@ use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+pub use client::{Client, ClientError};
 pub use peer::PeerSender;
 pub use proto::{NodeStatus, Reply, Request};
 

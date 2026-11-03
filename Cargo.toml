@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/raft", "crates/wal", "crates/kv", "crates/net", "bins/raft-node"]
+members = ["crates/raft", "crates/wal", "crates/kv", "crates/net", "bins/raft-node", "bins/raft-cli"]
 
 [workspace.package]
 version = "0.1.0"

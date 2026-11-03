@@ -262,6 +262,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "raft-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "kv",
+ "net",
+]
+
+[[package]]
 name = "raft-node"
 version = "0.1.0"
 dependencies = [
