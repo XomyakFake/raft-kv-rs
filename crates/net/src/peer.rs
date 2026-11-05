@@ -1,3 +1,4 @@
+use std::io;
 use std::net::TcpStream;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
@@ -33,6 +34,9 @@ fn run(self_id: NodeId, addr: &str, messages: Receiver<Message>) {
     let mut conn: Option<TcpStream> = None;
     // цикл закончится, когда PeerSender будет уничтожен
     for msg in messages {
+        if conn.as_ref().is_some_and(is_closed) {
+            conn = None;
+        }
         if conn.is_none() {
             conn = open(addr).ok();
         }
@@ -47,7 +51,20 @@ fn run(self_id: NodeId, addr: &str, messages: Receiver<Message>) {
     }
 }
 
-fn open(addr: &str) -> std::io::Result<TcpStream> {
+fn is_closed(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return true;
+    }
+    // первая запись в закрытое соединение проходит без ошибки и теряется,
+    // поэтому проверяем чтением, WouldBlock значит, что соединение живо
+    let alive = matches!(
+        stream.peek(&mut [0u8; 1]),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock
+    );
+    !alive || stream.set_nonblocking(false).is_err()
+}
+
+fn open(addr: &str) -> io::Result<TcpStream> {
     let stream = crate::connect(addr, CONNECT_TIMEOUT)?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     Ok(stream)

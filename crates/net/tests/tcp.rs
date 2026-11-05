@@ -113,3 +113,30 @@ fn garbage_on_one_connection_does_not_break_the_server() {
     let reply: Reply = frame::recv(&mut good).unwrap();
     assert_eq!(reply, Reply::Status(status()));
 }
+
+#[test]
+fn first_message_after_peer_restart_is_not_lost() {
+    // первый экземпляр узла читает одно сообщение и закрывается
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sender = PeerSender::spawn(1, addr.to_string());
+    sender.send(vote(1));
+    let (mut stream, _) = listener.accept().unwrap();
+    let first: Request = frame::recv(&mut stream).unwrap();
+    assert_eq!(
+        first,
+        Request::Raft {
+            from: 1,
+            msg: vote(1)
+        }
+    );
+    drop(stream);
+    drop(listener);
+    thread::sleep(Duration::from_millis(100));
+
+    // узел перезапущен на том же адресе, у sender осталось старое соединение
+    let received = start_server(TcpListener::bind(addr).unwrap());
+    sender.send(vote(2));
+    let delivered = received.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(delivered, (1, vote(2)));
+}
