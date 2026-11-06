@@ -21,3 +21,6 @@ jobs:
 
       - name: test
         run: cargo test
+
+      - name: simulator
+        run: cargo run --release --bin sim -- --seeds 1000

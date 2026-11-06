@@ -1,0 +1,11 @@
+[package]
+name = "sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+raft = { path = "../../crates/raft" }
+kv = { path = "../../crates/kv" }
+rand = { workspace = true }
+clap = { workspace = true }
