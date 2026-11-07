@@ -20,6 +20,9 @@ struct Args {
 
     #[arg(long, help = "Длительность одного прогона в тиках")]
     ticks: Option<u64>,
+
+    #[arg(long, help = "Печатать события прогона (удобно вместе с --seed)")]
+    trace: bool,
 }
 
 fn main() -> ExitCode {
@@ -40,6 +43,7 @@ fn main() -> ExitCode {
         if let Some(ticks) = args.ticks {
             config.ticks = ticks;
         }
+        config.trace = args.trace;
         match sim::run(&config) {
             Ok(report) => {
                 applied += report.applied;
@@ -50,7 +54,7 @@ fn main() -> ExitCode {
             }
             Err(violation) => {
                 println!("INVARIANT VIOLATED: {violation}");
-                println!("reproduce with: cargo run --bin sim -- --seed {seed}");
+                println!("reproduce with: cargo run --bin sim -- --seed {seed} --trace");
                 return ExitCode::FAILURE;
             }
         }

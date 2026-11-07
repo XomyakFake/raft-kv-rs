@@ -16,6 +16,11 @@ pub struct SimConfig {
     pub nodes: usize,
     pub ticks: u64,
     pub max_delay: u64,
+    pub drop_rate: f64,
+    pub duplicate_rate: f64,
+    pub partition_rate: f64,
+    pub heal_rate: f64,
+    pub trace: bool,
     pub request_rate: f64,
 }
 
@@ -26,6 +31,11 @@ impl SimConfig {
             nodes: 3 + (seed % 3) as usize,
             ticks: 2000,
             max_delay: 3,
+            drop_rate: 0.1,
+            duplicate_rate: 0.05,
+            partition_rate: 0.01,
+            heal_rate: 0.03,
+            trace: false,
             request_rate: 0.3,
         }
     }
@@ -38,6 +48,7 @@ pub struct Report {
     pub messages: u64,
     pub leaders: usize,
     pub max_term: Term,
+    pub partitions: u64,
     pub proposed: usize,
     pub applied: usize,
 }
@@ -59,6 +70,7 @@ struct Simulator {
     proposed: BTreeMap<(LogIndex, Term), Command>,
     next_value: u64,
     messages: u64,
+    partitions: u64,
 }
 
 fn raft_config() -> Config {
@@ -98,17 +110,24 @@ impl Simulator {
             rng: StdRng::seed_from_u64(config.seed),
             now: 0,
             nodes,
-            network: Network::new(config.max_delay),
+            network: Network::new(
+                config.nodes,
+                config.max_delay,
+                config.drop_rate,
+                config.duplicate_rate,
+            ),
             checker: Checker::new(),
             proposed: BTreeMap::new(),
             next_value: 0,
             messages: 0,
+            partitions: 0,
             config,
         }
     }
 
     fn step(&mut self) -> Result<(), String> {
         self.now += 1;
+        self.chaos();
         for envelope in self.network.deliver(self.now) {
             let index = envelope.to as usize - 1;
             let out = self.nodes[index].raft.step(envelope.from, envelope.msg);
@@ -120,6 +139,28 @@ impl Simulator {
         }
         self.client_request()?;
         self.check_invariants()
+    }
+
+    fn chaos(&mut self) {
+        if self.network.is_partitioned() {
+            if self.rng.gen_bool(self.config.heal_rate) {
+                self.network.heal();
+                self.trace("network healed");
+            }
+        } else if self.rng.gen_bool(self.config.partition_rate) {
+            self.network.partition(&mut self.rng);
+            self.partitions += 1;
+            self.trace(&format!(
+                "network partitioned: {}",
+                self.network.describe_groups()
+            ));
+        }
+    }
+
+    fn trace(&self, event: &str) {
+        if self.config.trace {
+            eprintln!("[tick {:>5}] {event}", self.now);
+        }
     }
 
     fn handle_output(&mut self, index: usize, out: Output) -> Result<(), String> {
@@ -170,8 +211,15 @@ impl Simulator {
     }
 
     fn check_invariants(&mut self) -> Result<(), String> {
-        for node in &self.nodes {
-            self.checker.check_election_safety(&node.raft)?;
+        for index in 0..self.nodes.len() {
+            let raft = &self.nodes[index].raft;
+            if self.checker.check_election_safety(raft)? {
+                self.trace(&format!(
+                    "node {} is the leader of term {}",
+                    raft.id(),
+                    raft.term()
+                ));
+            }
         }
         Ok(())
     }
@@ -189,6 +237,7 @@ impl Simulator {
             ticks: self.now,
             messages: self.messages,
             leaders: self.checker.leaders_seen(),
+            partitions: self.partitions,
             max_term: self
                 .nodes
                 .iter()

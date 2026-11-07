@@ -22,9 +22,9 @@ impl Checker {
         &self.applied
     }
 
-    pub fn check_election_safety(&mut self, node: &RaftNode) -> Result<(), String> {
+    pub fn check_election_safety(&mut self, node: &RaftNode) -> Result<bool, String> {
         if node.role() != Role::Leader {
-            return Ok(());
+            return Ok(false);
         }
         match self.leaders.get(&node.term()) {
             Some(&leader) if leader != node.id() => Err(format!(
@@ -32,10 +32,10 @@ impl Checker {
                 node.id(),
                 node.term()
             )),
-            Some(_) => Ok(()),
+            Some(_) => Ok(false),
             None => {
                 self.leaders.insert(node.term(), node.id());
-                Ok(())
+                Ok(true)
             }
         }
     }
