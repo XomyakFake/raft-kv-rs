@@ -1,13 +1,11 @@
 use std::collections::BTreeMap;
 
 use kv::{Command, KvStore};
-use raft::{
-    persist, Config, LogIndex, MemStorage, NodeId, Output, Payload, PersistentState, RaftNode, Term,
-};
+use raft::{persist, Config, LogIndex, MemStorage, NodeId, Output, Payload, RaftNode, Term};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use crate::checker::Checker;
+use crate::checker::{check_log_matching, Checker};
 use crate::network::Network;
 
 #[derive(Debug, Clone)]
@@ -20,8 +18,10 @@ pub struct SimConfig {
     pub duplicate_rate: f64,
     pub partition_rate: f64,
     pub heal_rate: f64,
-    pub trace: bool,
+    pub crash_rate: f64,
+    pub restart_rate: f64,
     pub request_rate: f64,
+    pub trace: bool,
 }
 
 impl SimConfig {
@@ -35,8 +35,10 @@ impl SimConfig {
             duplicate_rate: 0.05,
             partition_rate: 0.01,
             heal_rate: 0.03,
-            trace: false,
+            crash_rate: 0.01,
+            restart_rate: 0.05,
             request_rate: 0.3,
+            trace: false,
         }
     }
 }
@@ -49,15 +51,19 @@ pub struct Report {
     pub leaders: usize,
     pub max_term: Term,
     pub partitions: u64,
+    pub crashes: u64,
     pub proposed: usize,
     pub applied: usize,
 }
 
 struct SimNode {
     id: NodeId,
-    raft: RaftNode,
+    raft: Option<RaftNode>,
+    // переживает падение узла
     disk: MemStorage,
+    // при падении теряется
     kv: KvStore,
+    starts: u64,
 }
 
 struct Simulator {
@@ -71,6 +77,7 @@ struct Simulator {
     next_value: u64,
     messages: u64,
     partitions: u64,
+    crashes: u64,
 }
 
 fn raft_config() -> Config {
@@ -91,22 +98,16 @@ pub fn run(config: &SimConfig) -> Result<Report, String> {
 
 impl Simulator {
     fn new(config: SimConfig) -> Simulator {
-        let ids: Vec<NodeId> = (1..=config.nodes as NodeId).collect();
-        let nodes = ids
-            .iter()
-            .map(|&id| {
-                let peers = ids.iter().copied().filter(|&peer| peer != id).collect();
-                // seed узла выводится из общего seed
-                let seed = config.seed.wrapping_mul(1000).wrapping_add(id);
-                SimNode {
-                    id,
-                    raft: RaftNode::new(id, peers, raft_config(), seed, PersistentState::default()),
-                    disk: MemStorage::new(),
-                    kv: KvStore::new(),
-                }
+        let nodes = (1..=config.nodes as NodeId)
+            .map(|id| SimNode {
+                id,
+                raft: None,
+                disk: MemStorage::new(),
+                kv: KvStore::new(),
+                starts: 0,
             })
             .collect();
-        Simulator {
+        let mut sim = Simulator {
             rng: StdRng::seed_from_u64(config.seed),
             now: 0,
             nodes,
@@ -121,8 +122,55 @@ impl Simulator {
             next_value: 0,
             messages: 0,
             partitions: 0,
+            crashes: 0,
             config,
+        };
+        for index in 0..sim.nodes.len() {
+            sim.start(index);
         }
+        sim
+    }
+
+    fn start(&mut self, index: usize) {
+        let node = &mut self.nodes[index];
+        let peers = (1..=self.config.nodes as NodeId)
+            .filter(|&peer| peer != node.id)
+            .collect();
+        // seed узла зависит от общего seed, id и номера запуска,
+        // так после рестарта таймауты другие
+        let seed = self
+            .config
+            .seed
+            .wrapping_mul(1000)
+            .wrapping_add(node.id * 100 + node.starts);
+        node.starts += 1;
+        node.raft = Some(RaftNode::new(
+            node.id,
+            peers,
+            raft_config(),
+            seed,
+            node.disk.state(),
+        ));
+    }
+
+    fn crash(&mut self, index: usize) {
+        let node = &mut self.nodes[index];
+        node.raft = None;
+        node.kv = KvStore::new();
+        self.crashes += 1;
+        self.trace(&format!("node {} crashed", self.nodes[index].id));
+    }
+
+    fn restart(&mut self, index: usize) {
+        self.start(index);
+        let node = &self.nodes[index];
+        let state = node.disk.state();
+        self.trace(&format!(
+            "node {} restarted with term {} and {} log entries",
+            node.id,
+            state.hard_state.term,
+            state.log.len()
+        ));
     }
 
     fn step(&mut self) -> Result<(), String> {
@@ -130,11 +178,17 @@ impl Simulator {
         self.chaos();
         for envelope in self.network.deliver(self.now) {
             let index = envelope.to as usize - 1;
-            let out = self.nodes[index].raft.step(envelope.from, envelope.msg);
+            let Some(raft) = self.nodes[index].raft.as_mut() else {
+                continue;
+            };
+            let out = raft.step(envelope.from, envelope.msg);
             self.handle_output(index, out)?;
         }
         for index in 0..self.nodes.len() {
-            let out = self.nodes[index].raft.tick();
+            let Some(raft) = self.nodes[index].raft.as_mut() else {
+                continue;
+            };
+            let out = raft.tick();
             self.handle_output(index, out)?;
         }
         self.client_request()?;
@@ -142,6 +196,17 @@ impl Simulator {
     }
 
     fn chaos(&mut self) {
+        if self.rng.gen_bool(self.config.crash_rate) {
+            let index = self.rng.gen_range(0..self.nodes.len());
+            if self.nodes[index].raft.is_some() {
+                self.crash(index);
+            }
+        }
+        for index in 0..self.nodes.len() {
+            if self.nodes[index].raft.is_none() && self.rng.gen_bool(self.config.restart_rate) {
+                self.restart(index);
+            }
+        }
         if self.network.is_partitioned() {
             if self.rng.gen_bool(self.config.heal_rate) {
                 self.network.heal();
@@ -165,13 +230,14 @@ impl Simulator {
 
     fn handle_output(&mut self, index: usize, out: Output) -> Result<(), String> {
         let node = &mut self.nodes[index];
+        let term = node.raft.as_ref().map_or(0, RaftNode::term);
         persist(&mut node.disk, &out).map_err(|err| err.to_string())?;
         for (to, msg) in out.messages {
             self.messages += 1;
             self.network.send(&mut self.rng, self.now, node.id, to, msg);
         }
         for entry in out.committed {
-            self.checker.check_apply(node.id, &entry)?;
+            self.checker.check_apply(node.id, term, &entry)?;
             if let Payload::Data(bytes) = &entry.payload {
                 let command = Command::decode(bytes).map_err(|err| err.to_string())?;
                 node.kv.apply(command);
@@ -186,12 +252,20 @@ impl Simulator {
         }
         let index = self.rng.gen_range(0..self.nodes.len());
         let command = self.random_command();
-        let node = &mut self.nodes[index];
-        if let Ok((log_index, out)) = node.raft.propose(command.encode()) {
-            self.proposed.insert((log_index, node.raft.term()), command);
-            self.handle_output(index, out)?;
-        }
+        self.propose(index, command)?;
         Ok(())
+    }
+
+    fn propose(&mut self, index: usize, command: Command) -> Result<bool, String> {
+        let Some(raft) = self.nodes[index].raft.as_mut() else {
+            return Ok(false);
+        };
+        let Ok((log_index, out)) = raft.propose(command.encode()) else {
+            return Ok(false);
+        };
+        self.proposed.insert((log_index, raft.term()), command);
+        self.handle_output(index, out)?;
+        Ok(true)
     }
 
     fn random_command(&mut self) -> Command {
@@ -211,14 +285,26 @@ impl Simulator {
     }
 
     fn check_invariants(&mut self) -> Result<(), String> {
-        for index in 0..self.nodes.len() {
-            let raft = &self.nodes[index].raft;
-            if self.checker.check_election_safety(raft)? {
-                self.trace(&format!(
-                    "node {} is the leader of term {}",
+        let live: Vec<&RaftNode> = self
+            .nodes
+            .iter()
+            .filter_map(|node| node.raft.as_ref())
+            .collect();
+        for raft in &live {
+            if self.checker.check_election_safety(raft)? && self.config.trace {
+                eprintln!(
+                    "[tick {:>5}] node {} is the leader of term {}",
+                    self.now,
                     raft.id(),
                     raft.term()
-                ));
+                );
+            }
+            self.checker.check_leader_completeness(raft)?;
+            self.checker.check_persistent_state(raft)?;
+        }
+        for (i, a) in live.iter().enumerate() {
+            for b in &live[i + 1..] {
+                check_log_matching(a, b)?;
             }
         }
         Ok(())
@@ -238,10 +324,11 @@ impl Simulator {
             messages: self.messages,
             leaders: self.checker.leaders_seen(),
             partitions: self.partitions,
+            crashes: self.crashes,
             max_term: self
                 .nodes
                 .iter()
-                .map(|node| node.raft.term())
+                .map(|node| node.disk.state().hard_state.term)
                 .max()
                 .unwrap_or(0),
             proposed: self.proposed.len(),
