@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use kv::{Command, KvStore};
-use raft::{persist, Config, LogIndex, MemStorage, NodeId, Output, Payload, RaftNode, Term};
+use raft::{persist, Config, LogIndex, MemStorage, NodeId, Output, Payload, RaftNode, Role, Term};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -13,6 +13,7 @@ pub struct SimConfig {
     pub seed: u64,
     pub nodes: usize,
     pub ticks: u64,
+    pub recovery_ticks: u64,
     pub max_delay: u64,
     pub drop_rate: f64,
     pub duplicate_rate: f64,
@@ -30,6 +31,7 @@ impl SimConfig {
             seed,
             nodes: 3 + (seed % 3) as usize,
             ticks: 2000,
+            recovery_ticks: 300,
             max_delay: 3,
             drop_rate: 0.1,
             duplicate_rate: 0.05,
@@ -78,7 +80,10 @@ struct Simulator {
     messages: u64,
     partitions: u64,
     crashes: u64,
+    calm: bool,
 }
+
+const FINAL_KEY: &str = "final";
 
 fn raft_config() -> Config {
     Config {
@@ -93,6 +98,7 @@ pub fn run(config: &SimConfig) -> Result<Report, String> {
     for _ in 0..config.ticks {
         sim.step().map_err(|err| sim.describe(err))?;
     }
+    sim.finish().map_err(|err| sim.describe(err))?;
     Ok(sim.report())
 }
 
@@ -123,6 +129,7 @@ impl Simulator {
             messages: 0,
             partitions: 0,
             crashes: 0,
+            calm: false,
             config,
         };
         for index in 0..sim.nodes.len() {
@@ -196,6 +203,9 @@ impl Simulator {
     }
 
     fn chaos(&mut self) {
+        if self.calm {
+            return;
+        }
         if self.rng.gen_bool(self.config.crash_rate) {
             let index = self.rng.gen_range(0..self.nodes.len());
             if self.nodes[index].raft.is_some() {
@@ -247,7 +257,7 @@ impl Simulator {
     }
 
     fn client_request(&mut self) -> Result<(), String> {
-        if !self.rng.gen_bool(self.config.request_rate) {
+        if self.calm || !self.rng.gen_bool(self.config.request_rate) {
             return Ok(());
         }
         let index = self.rng.gen_range(0..self.nodes.len());
@@ -305,6 +315,114 @@ impl Simulator {
         for (i, a) in live.iter().enumerate() {
             for b in &live[i + 1..] {
                 check_log_matching(a, b)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        self.calm = true;
+        self.network.heal();
+        self.network.drop_rate = 0.0;
+        self.network.duplicate_rate = 0.0;
+        for index in 0..self.nodes.len() {
+            if self.nodes[index].raft.is_none() {
+                self.restart(index);
+            }
+        }
+        self.trace("chaos is over: network healed, all nodes are up");
+        for _ in 0..self.config.recovery_ticks {
+            self.step()?;
+        }
+
+        // после восстановления кластер обязан принять новую запись
+        let leader = self.single_leader()?;
+        let command = Command::Put {
+            key: FINAL_KEY.to_string(),
+            value: self.config.seed.to_string(),
+        };
+        if !self.propose(leader, command)? {
+            return Err("leader refused the final write".to_string());
+        }
+        for _ in 0..self.config.recovery_ticks {
+            self.step()?;
+        }
+        self.check_converged()
+    }
+
+    fn single_leader(&self) -> Result<usize, String> {
+        let leaders: Vec<usize> = (0..self.nodes.len())
+            .filter(|&index| {
+                let raft = self.nodes[index].raft.as_ref();
+                raft.is_some_and(|raft| raft.role() == Role::Leader)
+            })
+            .collect();
+        match leaders[..] {
+            [leader] => Ok(leader),
+            _ => Err(format!(
+                "after recovery there must be one leader, found {}",
+                leaders.len()
+            )),
+        }
+    }
+
+    fn check_converged(&self) -> Result<(), String> {
+        // модель берёт команды не из лога, а из того, что помнит клиент
+        let applied = self.checker.applied();
+        let mut model = KvStore::new();
+        for entry in applied {
+            let Payload::Data(bytes) = &entry.payload else {
+                continue;
+            };
+            let command = self
+                .proposed
+                .get(&(entry.index, entry.term))
+                .ok_or_else(|| format!("committed {entry:?} was never proposed by a client"))?;
+            if command.encode() != *bytes {
+                return Err(format!(
+                    "committed {entry:?} differs from proposed {command:?}"
+                ));
+            }
+            model.apply(command.clone());
+        }
+        if model.get(FINAL_KEY) != Some(self.config.seed.to_string().as_str()) {
+            return Err("the final write was not committed".to_string());
+        }
+
+        let leader = self.single_leader()?;
+        let term = self.nodes[leader].raft.as_ref().map_or(0, RaftNode::term);
+        for node in &self.nodes {
+            let raft = node
+                .raft
+                .as_ref()
+                .ok_or_else(|| format!("node {} is down", node.id))?;
+            if raft.term() != term {
+                return Err(format!(
+                    "node {} is in term {}, leader in {term}",
+                    node.id,
+                    raft.term()
+                ));
+            }
+            if raft.log().entries() != applied {
+                return Err(format!(
+                    "log of node {} differs from committed entries",
+                    node.id
+                ));
+            }
+            if raft.last_applied() as usize != applied.len() {
+                return Err(format!(
+                    "node {} applied {} of {} committed entries",
+                    node.id,
+                    raft.last_applied(),
+                    applied.len()
+                ));
+            }
+            // все закоммиченные put и delete видны на каждом узле
+            if node.kv != model {
+                return Err(format!(
+                    "kv state of node {} differs from the model",
+                    node.id
+                ));
             }
         }
         Ok(())
