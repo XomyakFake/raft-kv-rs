@@ -102,6 +102,60 @@ fn leader_does_not_commit_old_term_entry_by_counting_replicas() {
 }
 
 #[test]
+fn figure_8_old_term_entry_on_majority_can_still_be_overwritten() {
+    // рис. 8, кластер из пяти узлов, (c) S1 снова лидер в term 4,
+    // в его логе запись 2 из term 2, у S2 она есть, у S3 нет
+    let mut s1 = node_with_state(1, 5, 3, None, &[1, 2]);
+    make_leader(&mut s1, 5);
+    assert_eq!(log_terms(&s1), vec![1, 2, 4]);
+    let mut s3 = node_with_state(3, 5, 4, Some(1), &[1]);
+    // S5 побывал лидером в term 3 и держит на индексе 2 свою запись
+    let mut s5 = node_with_state(5, 5, 4, None, &[1, 3]);
+
+    // S1 доставляет запись 2 узлу S3, теперь она на большинстве (S1, S2, S3)
+    let old_entry = s1.log().get(2).unwrap().clone();
+    let out = s3.step(1, append_entries(4, 1, 1, 1, vec![old_entry], 0));
+    assert_eq!(message_to(&out, 1), &append_ok(4, 2));
+    s1.step(2, append_ok(4, 2));
+    s1.step(3, append_ok(4, 2));
+    assert_eq!(s1.commit_index(), 0, "old term entry must not be committed");
+
+    // (d) S1 падает, S5 выигрывает выборы в term 5. Его последняя запись из term 3,
+    // у S3 из term 2, поэтому S3 отдаёт голос
+    let out = start_election(&mut s5);
+    let out = s3.step(5, message_to(&out, 3).clone());
+    assert_eq!(message_to(&out, 5), &vote(5, true));
+    s5.step(3, vote(5, true));
+    let out = s5.step(4, vote(5, true));
+    assert_eq!(s5.role(), Role::Leader);
+
+    // S5 стирает на S3 запись 2 из term 2. Если бы S1 закоммитил её,
+    // узлы разошлись бы навсегда
+    let probe = message_to(&out, 3).clone();
+    let out = s3.step(5, probe);
+    let retry = s5.step(3, message_to(&out, 5).clone());
+    s3.step(5, message_to(&retry, 3).clone());
+    assert_eq!(log_terms(&s3), vec![1, 3, 5]);
+}
+
+#[test]
+fn figure_8_current_term_entry_on_majority_protects_old_entries() {
+    // (e) другой исход, S1 успел доставить большинству запись своего term 4
+    let mut s1 = node_with_state(1, 5, 3, None, &[1, 2]);
+    make_leader(&mut s1, 5);
+    s1.step(2, append_ok(4, 3));
+    let out = s1.step(3, append_ok(4, 3));
+    // запись 2 закоммичена косвенно, вместе с записью 3
+    assert_eq!(indexes(&out.committed), vec![1, 2, 3]);
+
+    // теперь S5 не выиграть, у S2 и S3 последняя запись из term 4,
+    // это новее его term 3 (§5.4.1)
+    let mut s3 = node_with_state(3, 5, 4, Some(1), &[1, 2, 4]);
+    let out = s3.step(5, request_vote(5, 5, 2, 3));
+    assert_eq!(message_to(&out, 5), &vote(5, false));
+}
+
+#[test]
 fn single_node_commits_immediately() {
     let mut node = new_node(1, 1);
     start_election(&mut node);

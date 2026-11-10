@@ -5,7 +5,7 @@ use raft::{persist, Config, LogIndex, MemStorage, NodeId, Output, Payload, RaftN
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use crate::checker::{check_log_matching, Checker};
+use crate::checker::{check_durability, check_log_matching, Checker};
 use crate::network::Network;
 
 #[derive(Debug, Clone)]
@@ -85,11 +85,13 @@ struct Simulator {
 
 const FINAL_KEY: &str = "final";
 
-fn raft_config() -> Config {
+fn raft_config(seed: u64) -> Config {
     Config {
         election_timeout_min: 10,
         election_timeout_max: 20,
         heartbeat_interval: 2,
+        // маленькие пачки чаще оставляют follower с частью лога лидера
+        max_entries_per_message: 1 + (seed / 3 % 3) as usize,
     }
 }
 
@@ -151,13 +153,9 @@ impl Simulator {
             .wrapping_mul(1000)
             .wrapping_add(node.id * 100 + node.starts);
         node.starts += 1;
-        node.raft = Some(RaftNode::new(
-            node.id,
-            peers,
-            raft_config(),
-            seed,
-            node.disk.state(),
-        ));
+        let config = raft_config(self.config.seed);
+        let state = node.disk.state().clone();
+        node.raft = Some(RaftNode::new(node.id, peers, config, seed, state));
     }
 
     fn crash(&mut self, index: usize) {
@@ -207,7 +205,12 @@ impl Simulator {
             return;
         }
         if self.rng.gen_bool(self.config.crash_rate) {
-            let index = self.rng.gen_range(0..self.nodes.len());
+            // в половине случаев роняем лидера, его падение посреди репликации опаснее всего
+            let leader = (0..self.nodes.len()).find(|&index| self.is_leader(index));
+            let index = match leader {
+                Some(leader) if self.rng.gen_bool(0.5) => leader,
+                _ => self.rng.gen_range(0..self.nodes.len()),
+            };
             if self.nodes[index].raft.is_some() {
                 self.crash(index);
             }
@@ -230,6 +233,11 @@ impl Simulator {
                 self.network.describe_groups()
             ));
         }
+    }
+
+    fn is_leader(&self, index: usize) -> bool {
+        let raft = self.nodes[index].raft.as_ref();
+        raft.is_some_and(|raft| raft.role() == Role::Leader)
     }
 
     fn trace(&self, event: &str) {
@@ -295,6 +303,11 @@ impl Simulator {
     }
 
     fn check_invariants(&mut self) -> Result<(), String> {
+        for node in &self.nodes {
+            if let Some(raft) = &node.raft {
+                check_durability(raft, node.disk.state())?;
+            }
+        }
         let live: Vec<&RaftNode> = self
             .nodes
             .iter()
@@ -352,10 +365,7 @@ impl Simulator {
 
     fn single_leader(&self) -> Result<usize, String> {
         let leaders: Vec<usize> = (0..self.nodes.len())
-            .filter(|&index| {
-                let raft = self.nodes[index].raft.as_ref();
-                raft.is_some_and(|raft| raft.role() == Role::Leader)
-            })
+            .filter(|&index| self.is_leader(index))
             .collect();
         match leaders[..] {
             [leader] => Ok(leader),

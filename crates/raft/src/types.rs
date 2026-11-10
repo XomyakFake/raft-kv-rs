@@ -81,6 +81,7 @@ pub struct Config {
     pub election_timeout_min: u64,
     pub election_timeout_max: u64,
     pub heartbeat_interval: u64,
+    pub max_entries_per_message: usize,
 }
 
 impl Default for Config {
@@ -89,6 +90,7 @@ impl Default for Config {
             election_timeout_min: 15,
             election_timeout_max: 30,
             heartbeat_interval: 5,
+            max_entries_per_message: 64,
         }
     }
 }

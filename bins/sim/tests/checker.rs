@@ -1,7 +1,7 @@
 use raft::{
     Config, HardState, LogEntry, Message, NodeId, Payload, PersistentState, RaftNode, Role, Term,
 };
-use sim::checker::{check_log_matching, Checker};
+use sim::checker::{check_durability, check_log_matching, Checker};
 
 fn entry(term: Term, index: u64, data: &str) -> LogEntry {
     LogEntry {
@@ -142,4 +142,24 @@ fn term_going_back_and_double_vote_are_detected() {
         .check_persistent_state(&node(1, 4, None, vec![]))
         .unwrap_err();
     assert!(err.contains("went back"), "{err}");
+}
+
+#[test]
+fn state_missing_on_disk_is_detected() {
+    let node = node(1, 3, Some(2), vec![entry(1, 1, "a")]);
+    let mut disk = PersistentState {
+        hard_state: HardState {
+            term: 3,
+            voted_for: Some(2),
+        },
+        log: vec![entry(1, 1, "a")],
+    };
+    assert_eq!(check_durability(&node, &disk), Ok(()));
+
+    disk.hard_state.voted_for = None;
+    assert!(check_durability(&node, &disk).is_err());
+
+    disk.hard_state.voted_for = Some(2);
+    disk.log.clear();
+    assert!(check_durability(&node, &disk).is_err());
 }

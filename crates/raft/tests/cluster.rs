@@ -49,7 +49,7 @@ impl Cluster {
     }
 
     fn restart(&mut self, id: NodeId) {
-        let state = self.disks[id as usize - 1].state();
+        let state = self.disks[id as usize - 1].state().clone();
         self.start(id, state);
     }
 

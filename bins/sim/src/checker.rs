@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use raft::{LogEntry, NodeId, RaftNode, Role, Term};
+use raft::{HardState, LogEntry, NodeId, PersistentState, RaftNode, Role, Term};
 
 #[derive(Default)]
 pub struct Checker {
@@ -118,6 +118,27 @@ impl Checker {
         }
         Ok(())
     }
+}
+
+pub fn check_durability(node: &RaftNode, disk: &PersistentState) -> Result<(), String> {
+    let hard_state = HardState {
+        term: node.term(),
+        voted_for: node.voted_for(),
+    };
+    if disk.hard_state != hard_state {
+        return Err(format!(
+            "node {} has {hard_state:?} in memory but {:?} on disk",
+            node.id(),
+            disk.hard_state
+        ));
+    }
+    if disk.log != node.log().entries() {
+        return Err(format!(
+            "log of node {} on disk differs from memory",
+            node.id()
+        ));
+    }
+    Ok(())
 }
 
 pub fn check_log_matching(a: &RaftNode, b: &RaftNode) -> Result<(), String> {

@@ -9,6 +9,7 @@ pub fn config() -> Config {
         election_timeout_min: 10,
         election_timeout_max: 20,
         heartbeat_interval: 3,
+        max_entries_per_message: 64,
     }
 }
 

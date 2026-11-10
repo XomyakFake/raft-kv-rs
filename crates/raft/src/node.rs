@@ -7,8 +7,6 @@ use crate::log::RaftLog;
 use crate::storage::PersistentState;
 use crate::types::{Config, HardState, LogEntry, LogIndex, Message, NodeId, Payload, Role, Term};
 
-const MAX_ENTRIES_PER_MESSAGE: usize = 64;
-
 #[derive(Debug, Default)]
 pub struct Output {
     pub hard_state: Option<HardState>,
@@ -68,6 +66,7 @@ impl RaftNode {
         );
         assert!(config.election_timeout_min <= config.election_timeout_max);
         assert!(config.heartbeat_interval < config.election_timeout_min);
+        assert!(config.max_entries_per_message > 0);
         let mut node = RaftNode {
             id,
             peers,
@@ -368,7 +367,7 @@ impl RaftNode {
             .expect("next_index never points past the end of the log");
         let entries = self
             .log
-            .entries_from(next, MAX_ENTRIES_PER_MESSAGE)
+            .entries_from(next, self.config.max_entries_per_message)
             .to_vec();
         self.send(
             peer,
@@ -417,7 +416,8 @@ impl RaftNode {
                 Some(existing_term) if existing_term == entry.term => {}
                 // §5.3 конфликт, удаляем эту запись и всё после неё
                 Some(_) => {
-                    debug_assert!(entry.index > self.commit_index, "committed entry removed");
+                    // закоммиченную запись удалять нельзя, лучше упасть
+                    assert!(entry.index > self.commit_index, "committed entry removed");
                     self.truncate_log(entry.index);
                     self.append_entry(entry);
                 }

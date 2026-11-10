@@ -39,8 +39,8 @@ impl MemStorage {
         Self::default()
     }
 
-    pub fn state(&self) -> PersistentState {
-        self.state.clone()
+    pub fn state(&self) -> &PersistentState {
+        &self.state
     }
 }
 
