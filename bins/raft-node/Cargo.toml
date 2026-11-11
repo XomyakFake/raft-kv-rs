@@ -10,3 +10,6 @@ wal = { path = "../../crates/wal" }
 kv = { path = "../../crates/kv" }
 net = { path = "../../crates/net" }
 clap = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

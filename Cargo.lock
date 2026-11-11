@@ -278,6 +278,7 @@ dependencies = [
  "kv",
  "net",
  "raft",
+ "tempfile",
  "wal",
 ]
 
