@@ -147,6 +147,10 @@ impl RaftNode {
     }
 
     pub fn step(&mut self, from: NodeId, msg: Message) -> Output {
+        // состав кластера фиксирован, сообщения от чужих узлов игнорируем
+        if !self.peers.contains(&from) {
+            return self.take_output();
+        }
         // §5.1 больший term в любом сообщении переводит узел в follower
         if msg.term() > self.current_term {
             self.become_follower(msg.term());

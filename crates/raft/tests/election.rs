@@ -327,3 +327,17 @@ fn stale_leader_is_told_the_current_term() {
         other => panic!("unexpected message {other:?}"),
     }
 }
+
+#[test]
+fn messages_from_unknown_nodes_are_ignored() {
+    let mut node = new_node(1, 3);
+    let out = node.step(9, request_vote(5, 9, 0, 0));
+    assert!(out.messages.is_empty());
+    assert!(out.hard_state.is_none());
+    assert_eq!(node.term(), 0);
+
+    make_leader(&mut node, 3);
+    let out = node.step(9, append_ok(1, 1));
+    assert!(out.messages.is_empty());
+    assert_eq!(node.role(), Role::Leader);
+}

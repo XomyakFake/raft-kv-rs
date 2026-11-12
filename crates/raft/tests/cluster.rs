@@ -23,10 +23,13 @@ impl Cluster {
             applied: Vec::new(),
             queue: VecDeque::new(),
         };
-        for id in 1..=size {
+        // start считает соседей по числу мест, поэтому сначала создаём все места
+        for _ in 1..=size {
             cluster.disks.push(MemStorage::new());
             cluster.applied.push(Vec::new());
             cluster.nodes.push(None);
+        }
+        for id in 1..=size {
             cluster.start(id, PersistentState::default());
         }
         cluster
